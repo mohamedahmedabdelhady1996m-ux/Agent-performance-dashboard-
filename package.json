@@ -1,0 +1,10 @@
+{
+  "name": "agent-performance-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Agent Performance Dashboard with a Postgres-backed save (Vercel + Neon)",
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.0"
+  },
+  "engines": { "node": ">=20" }
+}
