@@ -1959,9 +1959,14 @@ function apRenderDays(){
   $id('apDays').innerHTML = (kc.length?'<b>Saved in this dashboard file</b>'+kc.map(k=>row(k,gc[k],'cloud','saved in file')).join(''):'')
     + (kl.length?'<b>Imported, NOT saved to the file yet</b>'+kl.map(k=>row(k,gl[k],'local','unsaved')).join(''):'')
     || '<span style="color:var(--slate)">No imported days yet.</span>';
+  if(kc.length||kl.length) $id('apDays').insertAdjacentHTML('afterbegin','<div style="margin-bottom:8px"><span><b>All days</b></span><button data-all="1" style="background:#c0392b;color:#fff">Remove ALL days</button></div>');
 }
 function afterData(){ loadRows(); renderAll(); }
 $id('apDays').addEventListener('click',async e=>{
+  if(e.target.dataset&&e.target.dataset.all){
+    if(!confirm('Remove ALL imported days from the dashboard and the database? This cannot be undone.')) return;
+    CLOUD=[]; writeImported([]); afterData(); apRenderDays(); await saveDays([],null); return;
+  }
   const k=e.target.dataset&&e.target.dataset.k; if(!k||!confirm('Remove '+k.replace('|',' · ')+(e.target.dataset.src==='cloud'?' from the dashboard (the file is rewritten)':'')+'?')) return;
   const [st,d]=k.split('|'); writeImported(readImported().filter(r=>!(r.site===st&&r.date===d)));
   if(e.target.dataset.src==='cloud'){ CLOUD=CLOUD.filter(r=>!(r.site===st&&r.date===d)); } saveDays([k], null);
