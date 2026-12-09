@@ -1433,6 +1433,250 @@ body.a-user .nav-btn:not([data-tab=agents]),body.a-user #pfSwitch,body.a-user .s
   }catch(e){ window.__bootErr=String(e&&e.message||e); }
 })();
 </script>
+<script id="apEngine">
+const APE=(function(){ const module={exports:{}};
+// Core rules + CCM Web run parser (pure functions, no dependencies).
+// Input to parseRun is the sheet as an array of rows (what SheetJS gives with {header:1, raw:true}).
+
+const SITE_BY_GROUP = { '511': 'AC', '518': 'HA' };
+
+// ---- required shift time (login time) rules -------------------------------------------------
+// AC : 5h30 in months 1-4 and 10-12, 6h30 in months 6-9.  (May was not specified -> 5h30, same as April)
+// HA : 6h30 all year.
+// Both are for a normal 8-hour scheduled window. A longer window (overtime) scales in proportion.
+const BASE_HOURS = (site, month) =>
+  site === 'HA' ? 6.5 : ([6, 7, 8, 9].includes(month) ? 6.5 : 5.5);
+const NORMAL_WINDOW_H = 8;
+
+function requiredShiftSec(site, dateIso, windowHours) {
+  const month = +String(dateIso).slice(5, 7);
+  const w = windowHours && windowHours > 0 ? windowHours : NORMAL_WINDOW_H;
+  return Math.round(BASE_HOURS(site, month) * 3600 * (w / NORMAL_WINDOW_H));
+}
+
+const clean = (v) => String(v == null ? '' : v).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+
+// "9:00-19:00" -> 10, "16:00-24:00" -> 8, "OFF"/"Annual"/anything else -> null
+function windowHours(sch) {
+  const m = clean(sch).match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const a = +m[1] + +m[2] / 60, b = +m[3] + +m[4] / 60;
+  return Math.round(((b - a + 24) % 24 || 24) * 100) / 100;
+}
+
+// "2 Overtime Hours" / "8  Overtime Hours" / "3 hours overtime" -> 2 / 8 / 3 ; otherwise null
+function overtimeHours(caseText) {
+  const t = clean(caseText);
+  const m = t.match(/(\d+(?:\.\d+)?)\s*overtime\s*hours?/i) || t.match(/(\d+(?:\.\d+)?)\s*hours?\s*overtime/i);
+  return m ? +m[1] : null;
+}
+
+// Exceed = how much shorter than the required shift time the agent logged.   (definition awaiting confirmation)
+const exceedSec = (shiftSec, requiredSec) => Math.max(0, requiredSec - shiftSec);
+
+// ---- run parser --------------------------------------------------------------------------------
+const hms = (v) => {
+  if (v == null || v === '') return 0;
+  if (typeof v === 'number') return Math.round(v * 86400);
+  const m = String(v).trim().match(/^(\d+):(\d{2}):(\d{2})$/);
+  return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0;
+};
+const num = (v) => { const n = parseFloat(String(v == null ? '' : v).replace('%', '')); return Number.isFinite(n) ? n : 0; };
+const pad = (n) => String(n).padStart(2, '0');
+function dt(v) { // Excel serial | Date | "yyyy-mm-dd hh:mm:ss" -> "yyyy-mm-dd hh:mm:ss"
+  if (v == null || v === '') return '';
+  if (typeof v === 'number') {
+    const ms = Math.round((v - 25569) * 86400) * 1000, d = new Date(ms);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+  }
+  if (v instanceof Date) return dt((v.getTime() / 1000 + 0) / 86400 + 25569);
+  return String(v).trim();
+}
+const norm = (v) => clean(v).toLowerCase().replace(/[^a-z0-9%]/g, '');
+
+const FIELDS = [ // [key, header, kind]
+  ['firstLogin', 'firstlogindatetime', 'dt'], ['lastLogout', 'lastlogoutdatetime', 'dt'],
+  ['totalShift', 'totalshifttimehhmmss', 't'], ['idle', 'idletimehhmmss', 't'],
+  ['avgRing', 'averageringingtimehhmmss', 't'], ['calls', 'acdcallshandled', 'n'],
+  ['shortCalls', 'acdshorthandlecallcount', 'n'], ['talk', 'acdtruetalktimehhmmss', 't'],
+  ['hold', 'acdholdtimehhmmss', 't'], ['avgTalk', 'averageacdtruetalktimehhmmss', 't'],
+  ['callsPerHr', 'trueacdcallsperhour', 'n'], ['wrap', 'wrapuptimehhmmss', 't'],
+  ['avgWrap', 'averagewrapuptimehhmmss', 't'], ['nonAcdTalk', 'nonacdtruetalktimehhmmss', 't'],
+  ['nonAcdHold', 'nonacdholdtimehhmmss', 't'], ['nonAcdCalls', 'nonacdcallshandled', 'n'],
+  ['outTime', 'originatedoutboundtimehhmmss', 't'], ['outHold', 'outboundholdtimehhmmss', 't'],
+  ['outCalls', 'callsoutbound', 'n'], ['totalHold', 'totalholdtimehhmmss', 't'],
+  ['avgHold', 'averageholdtimehhmmss', 't'], ['holdCount', 'totalholdcount', 'n'],
+  ['mkb', 'totalmakebusytimehhmmss', 't'], ['avgMkb', 'averagemakebusytimehhmmss', 't'],
+  ['mkbCount', 'makebusycount', 'n'], ['dnd', 'totaldndtimehhmmss', 't'],
+  ['avgDnd', 'averagedndtimehhmmss', 't'], ['dndCount', 'dndcount', 'n'],
+  ['requeue', 'requeuecount', 'n'], ['occ', 'occupancy%', 'pct'],
+];
+
+function parseRun(rows) {
+  const hi = rows.findIndex((r) => r && r.some((c) => norm(c) === 'reporting') && r.some((c) => norm(c) === 'fullname'));
+  if (hi < 0) throw new Error('This does not look like a CCM Web "Agent Group Event by Period" run (no Reporting / Full name header).');
+  const flat = rows.slice(0, hi).flat().map(clean).filter(Boolean);
+  const grp = flat.map((t) => t.match(/\]\s*(\d{3})\s*-\s*(.+)$/)).find(Boolean);
+  if (!grp) throw new Error('Could not find the agent group (e.g. "511 - MAINTENANCE AGENT GROUP") in the run header.');
+  const groupNo = grp[1], groupName = grp[2].trim(), site = SITE_BY_GROUP[groupNo];
+  if (!site) throw new Error(`Agent group ${groupNo} is not mapped to AC or HA yet.`);
+  const range = flat.map((t) => t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s*-\s*(\d{1,2})\/(\d{1,2})\/(\d{4})$/)).find(Boolean);
+  if (!range) throw new Error('Could not read the report date range from the run header.');
+  const iso = (m, d, y) => `${y}-${pad(m)}-${pad(d)}`;                       // CCM Web prints M/D/YYYY
+  const d1 = iso(range[1], range[2], range[3]), d2 = iso(range[4], range[5], range[6]);
+  if (d1 !== d2) throw new Error(`This run covers ${d1} to ${d2}. Upload one day per run.`);
+  const created = flat.find((t) => /^Created on /i.test(t)) || '';
+
+  const h = rows[hi].map(norm), col = {};
+  col.id = h.indexOf('reporting'); col.name = h.indexOf('fullname');
+  const missing = [];
+  FIELDS.forEach(([k, hd]) => { col[k] = h.indexOf(hd); if (col[k] < 0) missing.push(hd); });
+  if (missing.length) throw new Error('Missing columns in the run: ' + missing.join(', '));
+
+  const agents = []; let totals = null;
+  for (const r of rows.slice(hi + 1)) {
+    if (!r) continue;
+    if (r.some((c) => norm(c) === 'totals')) { totals = r; continue; }
+    const id = clean(r[col.id]);
+    if (!/^\d+$/.test(id) || !clean(r[col.name])) continue;
+    const a = { loginId: id, name: clean(r[col.name]) };
+    FIELDS.forEach(([k, , kind]) => {
+      const v = r[col[k]];
+      a[k] = kind === 'dt' ? dt(v) : kind === 't' ? hms(v) : num(v);
+    });
+    agents.push(a);
+  }
+  return { groupNo, groupName, site, date: d1, created, agents, totals, colIndex: col };
+}
+
+// Compare what we parsed with the run's own "Totals" row. Returns a list of mismatches (empty = clean).
+function checkTotals(run) {
+  const out = [];
+  if (!run.totals) return ['no Totals row found'];
+  [['totalShift', 't'], ['idle', 't'], ['calls', 'n'], ['talk', 't'], ['hold', 't'], ['mkb', 't'], ['wrap', 't'], ['outTime', 't'], ['holdCount', 'n'], ['mkbCount', 'n']].forEach(([k]) => {
+    const exp = FIELDS.find((f) => f[0] === k)[2] === 't' ? hms(run.totals[run.colIndex[k]]) : num(run.totals[run.colIndex[k]]);
+    const got = run.agents.reduce((t, a) => t + a[k], 0);
+    if (exp !== got) out.push(`${k}: agents sum ${got} but Totals row says ${exp}`);
+  });
+  return out;
+}
+
+
+// ---- schedule parser ---------------------------------------------------------------------------
+const WD = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const isSerial = (v) => typeof v === 'number' && v > 40000 && v < 60000;
+const isoOf = (d) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+function addDays(iso, n) { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return isoOf(d); }
+// the schedule sometimes has the wrong year typed in the date cells (e.g. 2025 for 2026): the weekday names are right, so use them
+function dateFromSerial(serial, weekdayLabel) {
+  let d = new Date(Math.round((serial - 25569) * 86400) * 1000);
+  const w = WD.indexOf(clean(weekdayLabel).toLowerCase());
+  if (w >= 0 && d.getUTCDay() !== w) {
+    for (const dy of [1, -1, 2, -2]) {
+      const t = new Date(Date.UTC(d.getUTCFullYear() + dy, d.getUTCMonth(), d.getUTCDate()));
+      if (t.getUTCDay() === w) { d = t; break; }
+    }
+  }
+  return isoOf(d);
+}
+
+// rows -> { agents:{login:{name,section}}, days:{login:{date:[sch,case]}}, dates:[...] } | null when it is not a schedule
+function parseSchedule(rows) {
+  let hr = -1, lc = -1, ec = -1;
+  for (let r = 0; r < Math.min(rows.length, 8); r++) {
+    const row = rows[r] || [];
+    const li = row.findIndex((c) => norm(c) === 'login'), ei = row.findIndex((c) => norm(c) === 'employee');
+    if (li >= 0 && ei >= 0) { hr = r; lc = li; ec = ei; break; }
+  }
+  if (hr < 0) return null;
+  let dr = -1;
+  for (let r = 0; r < Math.min(rows.length, 8); r++) {
+    if ((rows[r] || []).filter((v, i) => i > lc && isSerial(v)).length >= 5) { dr = r; break; }
+  }
+  if (dr < 0) return null;
+  const cols = [];
+  rows[dr].forEach((v, i) => { if (i > lc && isSerial(v)) cols.push(i); });
+  const label = (i) => (rows[dr - 1] || [])[i] || (rows[hr] || [])[i] || '';
+  const dateOf = {}; cols.forEach((c) => { dateOf[c] = dateFromSerial(rows[dr][c], label(c)); });
+  const out = { agents: {}, days: {}, dates: cols.map((c) => dateOf[c]) };
+  for (const row of rows.slice(Math.max(hr, dr) + 1)) {
+    if (!row) continue;
+    const login = clean(row[lc]);
+    if (!/^\d+$/.test(login) || !clean(row[ec])) continue;
+    out.agents[login] = { name: clean(row[ec]), section: clean(row[0]) };
+    const d = (out.days[login] = {});
+    cols.forEach((c) => {
+      const s = typeof row[c] === 'number' ? '' : clean(row[c]), k = clean(row[c + 3]);
+      if (s || k) d[dateOf[c]] = [s, k];
+    });
+  }
+  return out;
+}
+
+// ---- what one schedule day means for the required shift time ------------------------------------
+const NON_WORK = /^(off|annual|casual|vacation|sick|maternity|military|extra off|funeral|credit|termination|resign|no show|pending|pass|annual 20\d\d)/i;
+const EXCUSED = /training|tarining|shadow|sales|support whatsapp|child ?care|chaild care|work mission|window/i;
+function dayInfo(sch, caseText, site, dateIso) {
+  const s = clean(sch), k = clean(caseText);
+  const win = windowHours(s), perHour = requiredShiftSec(site, dateIso, NORMAL_WINDOW_H) / NORMAL_WINDOW_H;
+  const off = win == null && NON_WORK.test(s);
+  const isOT = /overtime/i.test(k);
+  let req = requiredShiftSec(site, dateIso, isOT && win ? win : null);
+  const notes = [];
+  if (isOT) notes.push('Overtime ' + (overtimeHours(k) ?? '') + (overtimeHours(k) != null ? 'h' : '') + (win ? ` · window ${win}h` : ''));
+  if (!isOT) {
+    const h = k.match(/(\d+(?:\.\d+)?)\s*(?:annual|credit|excuse)?\s*hours?/i);
+    if (h) { req = Math.max(0, req - Math.round(+h[1] * perHour)); notes.push(`${h[1]}h off`); }
+    if (/half\s*(?:annual\s*)?day/i.test(k)) { req = Math.round(req / 2); notes.push('half day'); }
+  }
+  return { off, req, excused: EXCUSED.test(k + ' ' + s), win, band: win ? s : '', note: notes.join(' · ') };
+}
+
+// ---- run + schedule -> dashboard rows -----------------------------------------------------------
+function computeRows(run, sched) {
+  const rows = [], info = { rows: 0, notInSchedule: [], carryOver: 0, workedOnOff: 0, overtime: 0, noEntry: 0 };
+  for (const a of run.agents) {
+    const sd = sched && sched.days[a.loginId];
+    const entry = sd && sd[run.date];
+    const known = !!(sched && sched.agents[a.loginId]);
+    if (sched && !known) info.notInSchedule.push(a.loginId + ' ' + a.name);
+    if (sched && known && !entry) info.noEntry++;
+    const di = entry ? dayInfo(entry[0], entry[1], run.site, run.date) : dayInfo('', '', run.site, run.date);
+    const prev = sd && sd[addDays(run.date, -1)];
+    const prevNight = !!(prev && /-\s*24:00$/.test(clean(prev[0])));
+    const frag = a.firstLogin.slice(11) === '00:00:00' && a.totalShift < 1800 && (prevNight || !entry);
+    let sch = di.off || frag ? 0 : di.req;
+    const exceed = sch > 0 && !di.excused ? Math.max(0, sch - a.totalShift) : 0;
+    const notes = [];
+    if (frag) { notes.push('Carry-over of the previous night shift'); info.carryOver++; }
+    else if (di.off && a.totalShift >= 1800) { notes.push('Logged in on a scheduled day off'); info.workedOnOff++; }
+    if (di.note) notes.push(di.note);
+    if (/overtime/i.test(entry ? entry[1] : '')) info.overtime++;
+    rows.push({
+      site: run.site, date: run.date, loginId: +a.loginId, name: a.name, shift: di.band, sched: sch, exceed,
+      talk: a.talk, hold: a.totalHold, mkb: a.mkb, idle: a.idle, calls: a.calls, holds: a.holdCount, mkbCt: a.mkbCount,
+      occ: a.occ / 100, totalShift: a.totalShift, first: a.firstLogin, last: a.lastLogout,
+      comments: notes.join(' · '), cases: entry ? entry[1] : '', logged: a.totalShift, outbound: a.outTime,
+    });
+    info.rows++;
+  }
+  return { rows, info };
+}
+
+// A new schedule upload is merged into the stored one: same date -> the new file wins, other dates (e.g. last month) are kept.
+function mergeSchedule(old, nw) {
+  if (!old) return nw;
+  const out = { agents: Object.assign({}, old.agents, nw.agents), days: {}, dates: [...new Set([...old.dates, ...nw.dates])].sort() };
+  for (const l of new Set([...Object.keys(old.days), ...Object.keys(nw.days)])) out.days[l] = Object.assign({}, old.days[l] || {}, nw.days[l] || {});
+  return out;
+}
+
+const isRawRun = (rows) => rows.slice(0, 12).some((r) => (r || []).some((c) => /agent group event by period/i.test(clean(c))));
+
+module.exports = { parseRun, checkTotals, parseSchedule, mergeSchedule, dayInfo, computeRows, isRawRun, requiredShiftSec, windowHours, overtimeHours, exceedSec, addDays, BASE_HOURS, SITE_BY_GROUP };
+
+return module.exports; })();
+</script>
 <script>
 /* ==========================================================================
    DATA — saved days live in the CLOUD line below (rewritten by Save updated dashboard)
@@ -1453,7 +1697,7 @@ const WINDOW_RE=/window|ويندو|شباك|شبابيك/i;   // rows marked "Wi
 const AC_SHIFT_FROM='2026-10-01', AC_SHIFT_SEC=5.5*3600;   // AC scheduled shift (login time) = exactly 5h 30m for every AC row from 1 Oct 2026
 const HA_LONG={fam:['9:00-19:00','9:00-21:00','11:00-19:00'], band:'9:00-21:00', inMin:8*60, inMax:10.5*60, outMin:19.5*60, outMax:23*60};   // HA agents who log in ~09:00 and out ~21:00 (sheet's First login / Last logout) = the 9-to-9 shift
 const hmMin = v => { const m=String(v||'').slice(11,16).match(/^(\d{1,2}):(\d{2})$/); return m?+m[1]*60+ +m[2]:null; };
-const norm = r => { NUMK.forEach(k => r[k] = num(r[k])); if(r.site==='AC' && String(r.date)>=AC_SHIFT_FROM && r.sched>0) r.sched=AC_SHIFT_SEC; if(WINDOW_RE.test([r.shift,r.comments,r.cases].join(' '))) r.exceed=0; r.name = String(r.name||''); r.shift = r.shift||''; r.first = r.first||''; r.last = r.last||'';
+const norm = r => { NUMK.forEach(k => r[k] = num(r[k])); if(r.sched>0 && !/overtime|hours?\b|half/i.test(String(r.cases||'')+' '+String(r.comments||''))) r.sched=APE.requiredShiftSec(r.site,r.date); if(WINDOW_RE.test([r.shift,r.comments,r.cases].join(' '))) r.exceed=0; r.name = String(r.name||''); r.shift = r.shift||''; r.first = r.first||''; r.last = r.last||'';
   if(r.site==='HA'){ const a=hmMin(r.first), b=hmMin(r.last); if(a!=null&&b!=null&&a>=HA_LONG.inMin&&a<=HA_LONG.inMax&&b>=HA_LONG.outMin&&b<=HA_LONG.outMax) r.shift=HA_LONG.band; else if(a!=null&&b!=null&&HA_LONG.fam.indexOf(r.shift)>=0&&a>=420&&a<=840&&b>=1020&&b-a>=480&&b-a<=840) r.shift=Math.round(a/60)+':00-'+Math.round(b/60)+':00'; }   // HA long shifts: band taken from the real First login / Last logout, rounded to the nearest hour r.comments = r.comments||'';
   const t = r.totalShift || (r.talk+r.hold+r.mkb+r.idle); if(t>0) r.occ = (r.talk+r.hold+r.mkb)/t;   // Occupancy = (Talk+Hold+MKB) / total shift time
   return r; };
@@ -1686,12 +1930,12 @@ function renderTrends(){
 
 /* ============ rankings ============ */
 const N = 10;   // rows shown per list
-const WEIGHTS = {calls:.20, ahtK:.25, occ:.25, mkb:.15, exceed:.15};   // weighted KPI score (sums to 1)
+const WEIGHTS = {calls:.35, ahtK:.35, mkb:.15, exceed:.15};   // weighted KPI score (sums to 1)
 function withScore(list){
   const n=list.length; if(n<2) return list.map(a=>({...a,score:50}));
   const L=list.map(a=>({...a,ahtK:a.calls?a.aht:99999}));
   const pr=(k,hi)=>{ const o=[...L].sort((x,y)=>hi?x[k]-y[k]:y[k]-x[k]), m=new Map(); o.forEach((a,i)=>m.set(a,i/(n-1)*100)); return m; };
-  const kp=[['calls',1],['ahtK',0],['occ',1],['mkb',0],['exceed',0]].map(([k,hi])=>[k,pr(k,hi)]);
+  const kp=[['calls',1],['ahtK',0],['mkb',0],['exceed',0]].map(([k,hi])=>[k,pr(k,hi)]);
   return L.map(a=>({...a,score:kp.reduce((t,[k,m])=>t+WEIGHTS[k]*m.get(a),0)}));
 }
 const plural = (n,w) => n+' '+w+(n===1?'':'s');
@@ -2015,13 +2259,43 @@ function parseWorkbook(wb,fname){
 }
 /*PARSE_END*/
 let apGroups=null;
+let AP_SCHED=null; try{ AP_SCHED=JSON.parse(localStorage.getItem('ap-sched')||'null'); }catch(e){}
 $id('apFile').onchange=async e=>{
   apGroups=null; apParsed=null; $id('apImport').disabled=true; const fs=[...e.target.files]; if(!fs.length) return;
   try{
-    apMsg('Reading '+fs.length+' file(s)…'); const gs=[];
-    if(fs.every(f=>/\.xlsx?$/i.test(f.name))){ await loadXLSXLib(); for(const f of fs){ const g=parseWorkbook(XLSX.read(await f.arrayBuffer(),{type:'array',sheetRows:3000}),f.name); if(!g){ gs.length=0; break; } gs.push(...g); } }
-    if(gs.length){ apGroups=gs; $id('apImport').disabled=false; apMsg('Ready: '+gs.map(g=>g.site+' · '+g.date+' · '+g.rows.length+' agents').join('  |  ')+'. Click Import.','ok'); return; }
-    if(fs.length>1) throw new Error('Multi-file import needs the Agent Performance workbook layout. Import other files one at a time.');
+    apMsg('Reading '+fs.length+' file(s)…'); const gs=[], runs=[], notes=[]; let sched=null, legacy=false;
+    if(fs.every(f=>/\.xlsx?$/i.test(f.name))){
+      await loadXLSXLib();
+      for(const f of fs){
+        const wb=XLSX.read(await f.arrayBuffer(),{type:'array',sheetRows:3000}); let used=false;
+        for(const sn of wb.SheetNames){
+          const rows=sheetRows(wb.Sheets[sn]);
+          const sc=APE.parseSchedule(rows); if(sc&&Object.keys(sc.agents).length){ sched=sc; used=true; continue; }
+          if(APE.isRawRun(rows)){ runs.push(APE.parseRun(rows)); used=true; }
+        }
+        if(!used){ const g=parseWorkbook(wb,f.name); if(!g){ legacy=true; break; } gs.push(...g); }
+      }
+    } else legacy=true;
+    if(sched){
+      AP_SCHED=APE.mergeSchedule(AP_SCHED,sched); try{ localStorage.setItem('ap-sched',JSON.stringify(AP_SCHED)); }catch(err){}
+      notes.push('Schedule saved in this browser: '+Object.keys(sched.agents).length+' agents · '+sched.dates[0]+' → '+sched.dates[sched.dates.length-1]+' (all stored: '+AP_SCHED.dates[0]+' → '+AP_SCHED.dates[AP_SCHED.dates.length-1]+')');
+    }
+    for(const run of runs){
+      const S=AP_SCHED&&AP_SCHED.dates.includes(run.date)?AP_SCHED:null;
+      const bad=APE.checkTotals(run); if(bad.length) notes.push('CHECK '+run.site+' '+run.date+': '+bad[0]);
+      const {rows,info}=APE.computeRows(run,S); gs.push({site:run.site,date:run.date,rows});
+      if(!S) notes.push(run.site+' '+run.date+': no schedule for this date, standard required shift time used (no overtime / leave)');
+      else{
+        if(info.noEntry>run.agents.length/2) notes.push(run.site+': the schedule has no shifts filled in for '+run.date+' yet, so standard required time is used. Upload the updated schedule and re-import this day');
+        if(info.notInSchedule.length) notes.push(run.site+': '+info.notInSchedule.length+' agent(s) not in the schedule ('+info.notInSchedule.slice(0,4).join(', ')+(info.notInSchedule.length>4?'…':'')+')');
+        if(info.overtime) notes.push(run.site+': '+info.overtime+' overtime shift(s)');
+        if(info.carryOver) notes.push(run.site+': '+info.carryOver+' carry-over row(s) from the previous night ignored');
+        if(info.workedOnOff) notes.push(run.site+': '+info.workedOnOff+' agent(s) logged in on a scheduled day off');
+      }
+    }
+    if(gs.length){ apGroups=gs; $id('apImport').disabled=false; apMsg('Ready: '+gs.map(g=>g.site+' · '+g.date+' · '+g.rows.length+' agents').join('  |  ')+(notes.length?'  —  '+notes.join(' · '):'')+'. Click Import.','ok'); return; }
+    if(sched){ apMsg(notes.join(' · ')+'. Now choose the run files (511 / 518) to import.','ok'); return; }
+    if(fs.length>1) throw new Error('Multi-file import needs CCM Web runs, the schedule, or the Agent Performance workbook. Import other files one at a time.');
     return legacyChange({target:{files:fs}});
   }catch(err){ apMsg(err.message,'err'); }
 };
@@ -2070,7 +2344,7 @@ function renderRail(list){
 function pfSelect(id){ state.selectedAgentId=id; renderProfiles(); const el=document.querySelector('.pf-tab.active'); if(el) el.scrollIntoView({block:'nearest'}); window.scrollTo(0,0); }
 
 /* ============ AGENT PROGRESS: is the agent improving? ============ */
-const ATT_W={calls:.20,aht:.25,occ:.25,exc:.15,mkb:.15}, clamp01=x=>Math.max(0,Math.min(1,x));
+const ATT_W={calls:.35,aht:.35,exc:.15,mkb:.15}, clamp01=x=>Math.max(0,Math.min(1,x));
 const comp=r=>({calls:clamp01(r.calls/T.callsPerAgentDay), aht:r.calls>=5?clamp01(ahtTgt(r.site)/(handleOf(r)/r.calls)):null, occ:clamp01(r.occ*100/T.occupancy), exc:r.exceed<=0?1:clamp01(1-r.exceed/1800), mkb:clamp01(1-r.mkb/3600)});
 const wscore=c=>{ let w=0,s=0; for(const k in ATT_W) if(c[k]!=null){ w+=ATT_W[k]; s+=ATT_W[k]*c[k]; } return w?s/w*100:0; };
 const dayScore=r=>wscore(comp(r)), avgOf=x=>x.length?x.reduce((p,q)=>p+q,0)/x.length:0;
@@ -2117,7 +2391,7 @@ function progress(a,rs,teamRows){
   if(wk.length>=2){ const w1=wk[wk.length-1], w0=wk[wk.length-2], d=w1.s-w0.s; add(d>=1?'good':d<=-1?'bad':'info',`Latest week (from ${dayName(w1.k)}) scored <b>${w1.s.toFixed(0)}</b> vs <b>${w0.s.toFixed(0)}</b> the week before (${sgn(d)} pts).`); }
   if(n>=3) add(lf.s>=0.2?'good':lf.s<=-0.2?'bad':'info',`Overall trend: <b>${sgn(lf.s,2)} pts per worked day</b> across the period.`);
   if(n>=2){ const bi=sc.indexOf(Math.max(...sc)), wi=sc.indexOf(Math.min(...sc)); add('info',`Best day <b>${dayName(rs[bi].date)}</b> (${sc[bi].toFixed(0)}) \u00b7 toughest day <b>${dayName(rs[wi].date)}</b> (${sc[wi].toFixed(0)}).`); }
-  add('info','Score = weighted attainment of targets: AHT 25%, occupancy 25%, calls 20%, break 15%, make-busy 15%.');
+  add('info','Score = weighted attainment of targets: AHT 35%, calls 35%, break 15%, make-busy 15%. Occupancy is shown for information only and is not part of the score.');
   const sec=`<div class="pf-sec"><h3>Progress &amp; improvement</h3><span>${ok?`First ${h} days vs last ${h} days of ${n} worked days`:'Needs at least 4 worked days in the selected period'}</span></div>`;
   const k8=`<div class="pf-kpis pf-k8">${cards}</div>`;
   const insC=`<div class="card pf-insc s6"><div class="panel-head"><h2>Improvement insights</h2></div><ul class="pf-ins">${I.join('')}</ul></div>`;
@@ -2163,7 +2437,7 @@ function renderProfiles(){
   const kp=[
     {l:'Average handle time', v:noCalls?'–':mmss(a.aht), u:noCalls?'':'min', good:a.aht<=ahtTgt(agSite(a)), d:dPct(a.aht,ahtTgt(agSite(a))), t:'vs target', c:'Team '+mmss(team.aht)+' · Target '+mmss(ahtTgt(agSite(a))), skip:noCalls},
     {l:'Calls handled', v:a.calls.toLocaleString(), u:'', good:a.cpd>=team.cpd, d:dPct(a.cpd,team.cpd), t:'vs team', c:a.cpd.toFixed(1)+' per day · team '+team.cpd.toFixed(1)},
-    {l:'Occupancy', v:a.occ.toFixed(1), u:'%', good:a.occ>=T.occupancy, d:a.occ-T.occupancy, pts:1, t:'vs target', c:'Team '+team.occ.toFixed(1)+'% · Target '+T.occupancy+'%'},
+    {l:'Occupancy', v:a.occ.toFixed(1), u:'%', good:true, d:0, pts:1, t:'', c:'Team '+team.occ.toFixed(1)+'% · information only, not scored', skip:true},
     {l:'Break compliance', v:a.brk.toFixed(0), u:'%', good:a.brk>=T.breakOk, d:a.brk-T.breakOk, pts:1, t:'of days within break', c:'Avg over break '+mmss(a.exceed)+' per day · team '+team.brk.toFixed(0)+'%'},
     {l:'Make-busy per day', v:a.mkb.toFixed(0), u:'min', good:a.mkb<=team.mkb, d:dPct(a.mkb,team.mkb), t:'vs team', c:plural(a.mkbCt,'MKB event')+' · team '+team.mkb.toFixed(0)+' min/day'},
     {l:'Hold time per call', v:noCalls?'–':a.hold.toFixed(0), u:noCalls?'':'sec', good:a.hold<=team.hold, d:dPct(a.hold,team.hold), t:'vs team', c:'Team '+team.hold.toFixed(0)+' sec per call', skip:noCalls}
