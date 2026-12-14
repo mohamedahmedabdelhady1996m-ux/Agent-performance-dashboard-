@@ -1345,6 +1345,52 @@ body .pfx-tbl tbody tr:hover td{background:#F4FAFE!important}
 @media (min-width:1280px){.pf-board>.card[data-sp='4']{grid-column:span 4}.pf-board>.card[data-sp='5']{grid-column:span 5}.pf-board>.card[data-sp='6']{grid-column:span 6}.pf-board>.card[data-sp='7']{grid-column:span 7}.pf-board>.card[data-sp='8']{grid-column:span 8}.pf-board>.card[data-sp='12']{grid-column:1/-1}}
 </style>
 
+<meta name="theme-color" content="#0F172A">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Agent Performance">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<style id="mobileApp">html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{-webkit-tap-highlight-color:transparent}
+#gate{height:100vh;height:100dvh;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+@media (max-width:760px){
+  html,body{min-width:0!important;width:100%;max-width:100%;overflow-x:hidden}html{overflow-x:hidden}
+  body{display:block!important;background:#EEF4FA;min-height:100dvh;padding-bottom:calc(74px + env(safe-area-inset-bottom))}
+  input,select,textarea{font-size:16px!important}
+  button,a,select{touch-action:manipulation}
+  .sidebar{position:fixed!important;left:0;right:0;top:auto!important;bottom:0;width:100%!important;height:auto!important;flex-direction:row!important;align-items:stretch;padding:6px 8px calc(6px + env(safe-area-inset-bottom))!important;margin:0!important;left:0!important;right:0!important;transform:none!important;z-index:60;background:rgba(15,23,42,.96)!important;border-right:0!important;border-top:1px solid rgba(148,163,184,.18)!important;box-shadow:0 -12px 32px rgba(15,23,42,.22)!important;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+  .sidebar .side-logo,.sidebar .brand,.sidebar .side-foot,#cloudStatus{display:none!important}
+  .sidebar nav{display:flex!important;flex:1;width:100%;gap:4px;justify-content:space-between}
+  .nav-btn{flex:1 1 0;min-width:0;flex-direction:column!important;justify-content:center;gap:4px!important;padding:8px 2px!important;margin:0!important;font-size:10.5px!important;line-height:1.15;text-align:center;border-radius:14px!important;white-space:normal;overflow:hidden;min-height:54px;padding-top:6px!important;padding-bottom:6px!important}
+  .nav-btn svg{width:22px!important;height:22px!important;flex:none}
+  .nav-btn.active{background:rgba(49,167,223,.2)!important;color:#fff!important}
+  .main{min-width:0;width:100%;max-width:100%}
+  .topbar{position:sticky!important;top:0;height:auto!important;flex-wrap:wrap;gap:10px;padding:calc(12px + env(safe-area-inset-top)) 16px 12px!important;background:rgba(255,255,255,.94)!important;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+  .topbar>div:first-child{min-width:0;flex:1 1 100%}
+  .topbar h1{font-size:18px;line-height:1.25}
+  .controls{width:100%;flex-wrap:wrap;gap:8px;min-width:0}
+  #dayFilter{width:100%}
+  .seg{width:100%;display:flex;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .seg::-webkit-scrollbar{display:none}
+  .seg button{flex:1 0 auto;white-space:nowrap;min-height:42px;padding:0 14px}
+  .content{padding:14px 12px 28px!important;max-width:100%!important;min-width:0}
+  .kpis,.pf-kpis,.insights,.rank-grid,.grid-2,.grid-3,.two-col{grid-template-columns:1fr!important}
+  .card,.ap-card{padding:16px!important;border-radius:16px!important}
+  .card:hover{transform:none}
+  table{display:block;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;white-space:nowrap}
+  canvas{max-width:100%}
+  .db-toolbar{flex-wrap:wrap;gap:8px}
+  .db-toolbar input{width:100%}
+  .modal,[role=dialog]{max-width:calc(100vw - 24px)!important}
+  .view{min-width:0}
+}
+@media (max-width:360px){.nav-btn{font-size:9.5px!important}.topbar h1{font-size:16px}}
+</style>
 </head>
 <body class="locked">
 <div id="gate">
@@ -3824,4 +3870,9 @@ html body .up-step{border:1px solid var(--line);border-radius:16px;padding:16px 
 @media (max-width:900px){html body .sidebar nav{overflow-x:auto;max-width:100%}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
+<script>
+if('serviceWorker' in navigator && /^https?:/.test(location.protocol)){
+  window.addEventListener('load',function(){navigator.serviceWorker.register('sw.js').catch(function(){});});
+}
+</script>
 </body></html>
